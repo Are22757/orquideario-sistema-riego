@@ -1,0 +1,186 @@
+### cfg_fn_set_modo — Guardar modo de operación · campo "outputs"
+--- antes
++++ después
+@@ -1 +1 @@
+-0+1
+
+### cfg_fn_set_modo — Guardar modo de operación · campo "wires"
+--- antes
++++ después
+@@ -1 +1 @@
+-[]+[["cfg_toggle_modo"]]
+
+### cfg_fn_set_modo — Guardar modo de operación · campo "func"
+--- antes
++++ después
+@@ -1,2 +1,8 @@
++// v7: mientras el receptor esté en línea, el modo lo define el selector -S1 del tablero
++const tablero = global.get('tableroEstado');
++if (tablero && global.get('receptorOnline') === true) {
++    node.warn('Modo de operación bloqueado: lo define el selector -S1 del tablero (' + tablero.modo + ')');
++    return { payload: global.get('modoOperacion') === 'automatico' };   // regresa el toggle a la posición real
++}
+ global.set('modoOperacion', msg.payload === true ? 'automatico' : 'manual');
+ return null;
+
+### rie_fn_evaluar — Evaluar y controlar riego automático · campo "func"
+--- antes
++++ después
+@@ -24,6 +24,9 @@
+ const online = global.get('receptorOnline') === true;
+ const encendida = real.rele === 1;
+ const esperando = !!ctrl.pendiente && (ahora - ctrl.pendiente.t) < CONFIRMACION_MS;
++// v7: con el tablero en paro, emergencia o rearme pendiente no se pide abrir
++const tablero = global.get('tableroEstado') || {};
++const bloqueado = !!(tablero.paro || tablero.emergencia || tablero.rearme);
+ 
+ function orden(valor, origen, razon) {
+     if (esperando && ctrl.pendiente.orden === valor) return null;   // ya enviada, esperando confirmación
+@@ -76,7 +79,7 @@
+                 cmd = orden('OFF', null, 'Riego completado: ' + durSeg + ' s cumplidos (promedio ' + prom + ')');
+             }
+         }
+-    } else if (modo === 'automatico' && !esperando) {
++    } else if (modo === 'automatico' && !esperando && !bloqueado) {
+         const enEnfriamiento = ctrl.ultimoCierre && (ahora - ctrl.ultimoCierre) < enfMin * 60 * 1000;
+         if (promedio !== null && promedio < limInf && !enEnfriamiento) {
+             cmd = orden('ON', 'automatico', 'Riego automático: promedio ' + prom + ' bajo el límite inferior (' +
+
+
+### rie_fn_manual — Procesar comando manual · campo "func"
+--- antes
++++ después
+@@ -11,6 +11,13 @@
+ }
+ if (!online) {
+     node.warn('Orden manual ignorada: receptor sin conexión');
++    return [null, { payload: 'actualizar' }];
++}
++
++// v7: con el tablero en paro, emergencia o rearme pendiente no se puede abrir
++const tablero = global.get('tableroEstado') || {};
++if (msg.payload === 'abrir' && (tablero.paro || tablero.emergencia || tablero.rearme)) {
++    node.warn('Orden manual ignorada: paro, emergencia o rearme pendiente en el tablero');
+     return [null, { payload: 'actualizar' }];
+ }
+ 
+
+
+### rie_fn_recibir — Registrar estado real del relé · campo "func"
+--- antes
++++ después
+@@ -37,8 +37,22 @@
+     tiempo_max: 'Cortada por el receptor: tiempo máximo local (' + p.maxSeg + ' s)',
+     sin_wifi:   'Cortada por el receptor: perdió el WiFi',
+     sin_mqtt:   'Cortada por el receptor: perdió la conexión MQTT',
+-    ota:        'Cortada por actualización de firmware (OTA)'
++    ota:        'Cortada por actualización de firmware (OTA)',
++    // Receptor v7 — mandos del tablero T1 (Planos Rev. 3.0, hojas 003 y 004)
++    local:              'Abierta localmente con Arranque (-S2), selector -S1 en MAN',
++    paro:               'Cerrada por Paro (-S3) en el tablero',
++    paro_transitorio:   'Cerrada por una apertura momentánea de -S3/-S0 (revisar cableado)',
++    emergencia:         'Cerrada por PARO DE EMERGENCIA (-S0)',
++    cambio_modo:        'Cerrada: se cambió el selector -S1',
++    bloqueo_emergencia: 'Orden rechazada: paro de emergencia (-S0) activo',
++    bloqueo_rearme:     'Orden rechazada: falta rearmar con Arranque (-S2)',
++    bloqueo_paro:       'Orden rechazada: Paro (-S3) presionado'
+ };
++// v7: si el receptor rechazó la orden por un bloqueo del tablero, ya no queda pendiente
++if (typeof p.motivo === 'string' && p.motivo.indexOf('bloqueo_') === 0 && ctrl.pendiente) {
++    ctrl.pendiente = null;
++    ctrl.sinConfirmar = false;
++}
+ let motivo;
+ if (p.motivo === 'orden') {
+     motivo = ctrl.razonOrden || (ahoraOn ? 'Abierta por orden' : 'Cerrada por orden');
+
+
+### rie_fn_vista — Armar vista del panel · campo "func"
+--- antes
++++ después
+@@ -23,6 +23,7 @@
+     sinConfirmar: ctrl.sinConfirmar === true,
+     promedio: (typeof ctrl.promedioValido === 'number') ? ctrl.promedioValido : null,
+     sensoresValidos: ctrl.sensoresValidos || 0,
+-    enfriamientoMin: enfriamientoMin
++    enfriamientoMin: enfriamientoMin,
++    tablero: online === true ? (global.get('tableroEstado') || null) : null   // v7
+ };
+ return msg;
+
+
+### rie_template_control — Control de riego · campo "format"
+--- antes
++++ después
+@@ -27,7 +27,7 @@
+ 
+ <div class="rc-wrap">
+   <div class="rc-head">
+-    <div class="rc-title">Control de riego (bomba / electroválvula)</div>
++    <div class="rc-title">Control de riego (electroválvula -Y1)</div>
+     <div class="rc-rx desconocido" id="rc-rx">Receptor: --</div>
+   </div>
+   <div class="rc-row">
+@@ -45,6 +45,7 @@
+     <div>Tiempo abierta: <b id="rc-tiempo">--</b></div>
+     <div>Promedio válido: <b id="rc-prom">--</b></div>
+     <div>Enfriamiento: <b id="rc-enf">--</b></div>
++    <div>Tablero: <b id="rc-tab">--</b></div>
+   </div>
+   <div class="rc-note" id="rc-nota"></div>
+ </div>
+@@ -61,6 +62,7 @@
+   var lblTiempo = document.getElementById('rc-tiempo');
+   var lblProm = document.getElementById('rc-prom');
+   var lblEnf = document.getElementById('rc-enf');
++  var lblTab = document.getElementById('rc-tab');
+ 
+   function render(e){
+     var online = e.receptor === 'online';
+@@ -76,14 +78,18 @@
+     }
+     motivo.textContent = e.motivo || '';
+ 
+-    lblModo.textContent = e.modoOperacion === 'manual' ? 'Manual' : 'Automático';
++    lblModo.textContent = (e.modoOperacion === 'manual' ? 'Manual' : 'Automático') + (e.tablero ? ' (selector -S1)' : '');
++    var t = e.tablero;
++    var bloq = !!(t && (t.paro || t.emergencia || t.rearme));
++    lblTab.textContent = !t ? '--' : (t.emergencia ? 'PARO DE EMERGENCIA (-S0)' : (t.rearme ? 'Falta rearmar con Arranque (-S2)' : (t.paro ? 'Paro (-S3) presionado' : 'Normal')));
++    lblTab.style.color = bloq ? '#e57373' : '';
+     lblTiempo.textContent = e.abierta ? (e.segOn + ' s') : '--';
+     lblProm.textContent = (e.promedio !== null && e.promedio !== undefined)
+       ? (e.promedio.toFixed(1) + ' % (' + e.sensoresValidos + ' sensores)') : 'sin datos';
+     lblEnf.textContent = e.enfriamientoMin > 0 ? ('faltan ' + e.enfriamientoMin + ' min') : 'no';
+ 
+     var habilitar = e.modoOperacion === 'manual' && online;
+-    btnAbrir.className = 'rc-btn open' + (habilitar ? '' : ' disabled');
++    btnAbrir.className = 'rc-btn open' + ((habilitar && !bloq) ? '' : ' disabled');
+     btnCerrar.className = 'rc-btn close' + (habilitar ? '' : ' disabled');
+ 
+     if (!online) {
+@@ -92,9 +98,13 @@
+     } else if (e.sinConfirmar) {
+       nota.className = 'rc-note warn';
+       nota.textContent = 'El receptor no confirmó la última orden. Revisa la conexión.';
++    } else if (bloq) {
++      nota.className = 'rc-note warn';
++      nota.textContent = 'Tablero en paro o emergencia: no se puede abrir la válvula hasta liberar y rearmar con Arranque (-S2).';
+     } else if (e.modoOperacion !== 'manual') {
+       nota.className = 'rc-note';
+-      nota.textContent = 'Los botones manuales solo funcionan en modo Manual (cámbialo arriba).';
++      nota.textContent = t ? 'Los botones manuales solo funcionan con el selector -S1 del tablero en MAN.'
++                           : 'Los botones manuales solo funcionan en modo Manual (cámbialo arriba).';
+     } else {
+       nota.className = 'rc-note';
+       nota.textContent = '';
+
+
+### NODO NUEVO: tab_group_v7 (group) — Página 9 — Tablero T1 (receptor -A1 v7): selector -S1, Paro -S3, Paro de emergencia -S0
+
+### NODO NUEVO: tab_comment01 (comment) — Estado del tablero T1 — conforme a Planos Eléctricos Rev. 3.0 (hojas 003 y 004)
+
+### NODO NUEVO: tab_mqtt_estado (mqtt in) — Estado del tablero T1
+
+### NODO NUEVO: tab_fn_registrar (function) — Registrar estado del tablero (-S1, -S3, -S0)
+
+### NODO NUEVO: tab_debug_estado (debug) — debug tablero T1

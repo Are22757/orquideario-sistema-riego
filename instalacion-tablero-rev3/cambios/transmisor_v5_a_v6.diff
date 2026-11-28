@@ -1,0 +1,133 @@
+--- transmisor_relay_v5.ino
++++ transmisor_relay_v6.ino
+@@ -1,22 +1,40 @@
+ // ============================================================
+-//  Heltec WiFi LoRa 32 V3  —  TRANSMISOR relay (v5)
+-//  Recibe datos de los Makerfabs Soil Moisture Sensor (SX1276)
+-//  y los retransmite al Heltec V3 Receptor con prefijo "HLT:"
++//  Heltec WiFi LoRa 32 V3  —  TRANSMISOR relay (v6) — -A3, nodo de adquisición T2
++//  Conforme a Planos Eléctricos Rev. 3.0 (Ref. 0309, octubre 2026)
++//  Recibe datos de los Makerfabs Soil Moisture Sensor (SX1276), -B11 a -B16,
++//  y los retransmite al Heltec V3 Receptor (-A1) con prefijo "HLT:"
+ //
+-//  NUEVO en v5: el receptor ahora es un ESP32 + REYAX RYLR998.
+-//    Cada paquete al receptor lleva el encabezado que exige el RYLR998:
+-//    [dst_lo, dst_hi, src_lo, src_hi, len] + "HLT:..."  (CRC LoRa ON)
++//  v6 AGREGA (sin cambiar la lógica de v5):
++//  - Mapa de registros del sensor real -B1 Tzone TZ-THT03R (hoja 006):
++//      reg 0 = Temperatura ×0,1 °C (con signo) · reg 1 = HR ×0,1 %
++//      regs 2–3 reservados (siempre 0) · 0x7FFF = sensor anormal
++//    El paquete "HLT:MB" conserva su formato: ST=1 = lectura válida del
++//    TZ-THT03R y CNT = contador de lecturas válidas de este nodo, así el
++//    receptor -A1 y Node-RED no cambian.
++//
++//  v5: cada paquete al receptor lleva el encabezado REYAX
++//    [dst_lo, dst_hi, src_lo, src_hi, len] + "HLT:..."  (CRC LoRa ON),
++//    que el receptor -A1 (Heltec V3, v6/v7) quita al recibir.
+ //    Validado el 22/oct/2026: Heltec -> RYLR998 sin pérdidas.
+ //
+-//  v4: maestro Modbus RTU (RS485) que lee el sensor
+-//  ambiental (HR / T) y lo envía al receptor como paquete aparte:
++//  v4: maestro Modbus RTU (RS485, -A4 MAX485) que lee el sensor
++//  ambiental -B1 (HR / T) y lo envía al receptor como paquete aparte:
+ //    "HLT:MB MB=1 ST=1 RH=60.1 TA=21.3 CNT=123*5A"
+ //    "HLT:MB MB=0 FC=3*41"            (esclavo sin respuesta)
+ //
+ //  Escenario:
+ //    Makerfabs Sensor → (LoRa SF9 CR4/7) → [este nodo]
+-//    Sensor RS485     → (Modbus RTU)     → [este nodo]
+-//                     → (LoRa SF9 CR4/5) → ESP32 + RYLR998 (receptor)
++//    Sensor RS485 -B1 → (Modbus RTU)     → [este nodo]
++//                     → (LoRa SF9 CR4/5) → Heltec V3 receptor (-A1, tablero T1)
++//
++//  Conexiones (hoja 006 · Jx-n = header x, pin n; pin 1 junto al USB-C):
++//    -A3:  5V (J2-2) ← X7:2 · GND (J2-1) ← X7:5
++//          No conectar el USB de -A3 con el 5V de X7 conectado (solo una fuente a la vez).
++//    -A4 MAX485: DI ← GPIO5 TX (J3-16) · DE+RE (puenteados) ← GPIO4 (J3-15)
++//                RO (5 V) → X7:7 → R1 1 kΩ → X7:8 (≈3,3 V) → GPIO6 RX (J3-17)
++//                R2 2 kΩ de X7:8 a X7:6 (0 V)
++//    -B1 TZ-THT03R: Modbus RTU 9600 8N1, dirección 1 (DIP: solo interruptor 8 en ON)
++//    No energizar -A3 sin la antena conectada (riesgo de dañar el SX1262).
+ //
+ //  Librerías: RadioLib (jgromes), U8g2 (oliver),
+ //             ModbusMaster (Doc Walker)
+@@ -67,15 +85,16 @@
+ #define REYAX_MAX_DATOS     240  // máximo de datos que acepta el RYLR998
+ 
+ // ----- Modbus RTU / RS485 (validado 10/oct/2026) -----------
+-#define RS485_RX      6     // RO  (vía BSS138, HV6 → LV6)
+-#define RS485_TX      5     // DI  (directo)
+-#define RS485_DE      4     // DE + RE (directo)
++#define RS485_RX      6     // RO  (vía divisor R1/R2 en X7:7–8, J3-17)
++#define RS485_TX      5     // DI  (directo, J3-16)
++#define RS485_DE      4     // DE + RE (directo, J3-15)
+ #define MB_BAUD       9600
+ #define MB_ESCLAVO_ID 1
+ #define MB_REG_INICIO 0x0000
+-#define MB_NUM_REGS   4     // 0=HR×10, 1=T×10 (con signo), 2=estado, 3=contador
++#define MB_NUM_REGS   4     // TZ-THT03R: 0=T×10 (con signo), 1=HR×10, 2–3 reservados (0)
++#define MB_SENSOR_ANORMAL 0x7FFF   // valor que entrega el TZ-THT03R si el sensor falla
+ 
+-#define MB_LECTURA_MS 10000UL   // período de lectura del esclavo
++#define MB_LECTURA_MS 10000UL   // período de lectura del esclavo (el TZ-THT03R actualiza cada 30 s)
+ #define MB_ENVIO_MS   30000UL   // período de envío por LoRa (≈0.3 s de aire c/u)
+ 
+ // Rangos físicos plausibles (lectura fuera de rango = inválida)
+@@ -108,8 +127,8 @@
+   bool     comOk          = false;  // última lectura Modbus válida
+   float    hr             = 0;      // %HR
+   float    t              = 0;      // °C
+-  uint16_t estado         = 0;      // reg 2: 1 = AHT10 OK, 0 = simulado
+-  uint16_t contador       = 0;      // reg 3: contador de lecturas del esclavo
++  uint16_t estado         = 0;      // 1 = lectura válida del TZ-THT03R
++  uint16_t contador       = 0;      // lecturas válidas acumuladas en este nodo
+   uint16_t fallosSeguidos = 0;
+   uint32_t intentos       = 0;
+   uint32_t okTotal        = 0;
+@@ -291,8 +310,8 @@
+ //  MODBUS
+ // ============================================================
+ 
+-// Checksum XOR estilo NMEA. El enlace A3→A1 va SIN CRC de radio,
+-// así que el receptor (capa 2a) validará el paquete MB con esto.
++// Checksum XOR estilo NMEA. El enlace A3→A1 ya va con CRC LoRa activado;
++// este checksum es una validación adicional del paquete MB en el receptor.
+ uint8_t checksumXOR(const char* s) {
+   uint8_t c = 0;
+   while (*s) c ^= (uint8_t)(*s++);
+@@ -324,10 +343,14 @@
+   uint8_t r = nodo.readHoldingRegisters(MB_REG_INICIO, MB_NUM_REGS);
+ 
+   if (r == nodo.ku8MBSuccess) {
+-    float    hr  = nodo.getResponseBuffer(0) / 10.0;
+-    float    t   = (int16_t)nodo.getResponseBuffer(1) / 10.0;
+-    uint16_t est = nodo.getResponseBuffer(2);
+-    uint16_t cnt = nodo.getResponseBuffer(3);
++    // TZ-THT03R: reg 0 = temperatura, reg 1 = humedad (orden inverso al Nano del prototipo)
++    if (nodo.getResponseBuffer(0) == MB_SENSOR_ANORMAL || nodo.getResponseBuffer(1) == MB_SENSOR_ANORMAL) {
++      Serial.println("[MB] El TZ-THT03R reporta sensor anormal (0x7FFF).");
++    }
++    float    hr  = nodo.getResponseBuffer(1) / 10.0;
++    float    t   = (int16_t)nodo.getResponseBuffer(0) / 10.0;
++    uint16_t est = 1;                       // lectura válida del sensor real
++    uint16_t cnt = (uint16_t)(amb.okTotal + 1);
+ 
+     if (hr < HR_MIN || hr > HR_MAX || t < T_MIN || t > T_MAX) {
+       amb.comOk = false;
+@@ -395,14 +418,14 @@
+ void setup() {
+   Serial.begin(115200);
+   delay(300);
+-  Serial.println("=== Heltec V3 — TRANSMISOR relay v5 (LoRa + Modbus -> REYAX) ===");
++  Serial.println("=== Heltec V3 — TRANSMISOR relay v6 (LoRa + Modbus TZ-THT03R -> receptor) ===");
+ 
+   iniciarVEXT();
+ 
+   display.begin();
+   display.clearBuffer();
+   display.setFont(u8g2_font_6x10_tf);
+-  display.drawStr(0, 12, "Heltec V3 Relay v5");
++  display.drawStr(0, 12, "Heltec V3 Relay v6");
+   display.drawStr(0, 28, "Sensor -> Receptor");
+   display.drawStr(0, 44, "Iniciando...");
+   display.sendBuffer();
